@@ -40,7 +40,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,27 +58,42 @@ import io.github.hh12356.hamenda.data.SCHOOL_PERIODS
 import io.github.hh12356.hamenda.util.dayName
 import io.github.hh12356.hamenda.util.periodsInRange
 
+private val intStateListSaver = listSaver<SnapshotStateList<Int>, Int>(
+    save = { it.toList() },
+    restore = { it.toMutableStateList() }
+)
+
+private fun exactPeriodsFor(startMin: Int, endMin: Int): List<Int> {
+    val matched = periodsInRange(startMin, endMin)
+    if (matched.isEmpty()) return emptyList()
+    val first = SCHOOL_PERIODS.first { it.index == matched.first() }
+    val last = SCHOOL_PERIODS.first { it.index == matched.last() }
+    return if (first.startMin == startMin && last.endMin == endMin) matched else emptyList()
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EditScreen(initial: CourseBlock, onCancel: () -> Unit, onSave: (CourseBlock) -> Unit) {
     BackHandler(onBack = onCancel)
-    var name by remember { mutableStateOf(initial.name) }
-    var teacher by remember { mutableStateOf(initial.teacher) }
-    var location by remember { mutableStateOf(initial.location) }
-    var color by remember { mutableIntStateOf(initial.color) }
-    var parity by remember { mutableIntStateOf(initial.parity) }
-    var day by remember { mutableIntStateOf(initial.dayOfWeek) }
-    var startH by remember { mutableStateOf((initial.startMin / 60).toString()) }
-    var startM by remember { mutableStateOf((initial.startMin % 60).toString()) }
-    var endH by remember { mutableStateOf((initial.endMin / 60).toString()) }
-    var endM by remember { mutableStateOf((initial.endMin % 60).toString()) }
+    val maxWeek = maxOf(25, initial.endWeek)
+    var name by rememberSaveable(initial.id) { mutableStateOf(initial.name) }
+    var teacher by rememberSaveable(initial.id) { mutableStateOf(initial.teacher) }
+    var location by rememberSaveable(initial.id) { mutableStateOf(initial.location) }
+    var color by rememberSaveable(initial.id) { mutableIntStateOf(initial.color) }
+    var day by rememberSaveable(initial.id) { mutableIntStateOf(initial.dayOfWeek) }
+    var startH by rememberSaveable(initial.id) { mutableStateOf((initial.startMin / 60).toString()) }
+    var startM by rememberSaveable(initial.id) { mutableStateOf((initial.startMin % 60).toString()) }
+    var endH by rememberSaveable(initial.id) { mutableStateOf((initial.endMin / 60).toString()) }
+    var endM by rememberSaveable(initial.id) { mutableStateOf((initial.endMin % 60).toString()) }
     var showNameError by remember { mutableStateOf(false) }
     var showTimeError by remember { mutableStateOf(false) }
-    val weeks = remember { mutableStateListOf<Int>().apply { addAll(initial.startWeek..initial.endWeek) } }
-    // 单/双周填充用的固定区间；否则反复点会按已筛过的周次越缩越小。
-    var weekLo by remember { mutableIntStateOf(initial.startWeek) }
-    var weekHi by remember { mutableIntStateOf(initial.endWeek) }
-    val periods = remember { mutableStateListOf<Int>().apply { addAll(periodsInRange(initial.startMin, initial.endMin)) } }
+    var showWeekError by remember { mutableStateOf(false) }
+    val weeks = rememberSaveable(initial.id, saver = intStateListSaver) {
+        mutableStateListOf<Int>().apply { addAll(initial.activeWeeks()) }
+    }
+    val periods = rememberSaveable(initial.id, saver = intStateListSaver) {
+        mutableStateListOf<Int>().apply { addAll(exactPeriodsFor(initial.startMin, initial.endMin)) }
+    }
 
     fun syncTimesFromPeriods() {
         val sel = periods.sorted()
@@ -93,6 +112,20 @@ fun EditScreen(initial: CourseBlock, onCancel: () -> Unit, onSave: (CourseBlock)
         val mm = m.toIntOrNull() ?: return null
         if (hh !in 0..23 || mm !in 0..59) return null
         return hh * 60 + mm
+    }
+
+    fun syncPeriodsFromTimes(
+        sh: String = startH,
+        sm: String = startM,
+        eh: String = endH,
+        em: String = endM
+    ) {
+        val s = timeOrNull(sh, sm)
+        val e = timeOrNull(eh, em)
+        periods.clear()
+        if (s != null && e != null && e > s) {
+            periods.addAll(exactPeriodsFor(s, e))
+        }
     }
 
     Column(
@@ -126,6 +159,10 @@ fun EditScreen(initial: CourseBlock, onCancel: () -> Unit, onSave: (CourseBlock)
                         showTimeError = true
                         return@Button
                     }
+                    if (weeks.isEmpty()) {
+                        showWeekError = true
+                        return@Button
+                    }
                     onSave(
                         initial.copy(
                             name = name.trim(),
@@ -134,11 +171,8 @@ fun EditScreen(initial: CourseBlock, onCancel: () -> Unit, onSave: (CourseBlock)
                             dayOfWeek = day,
                             startMin = start,
                             endMin = end,
-                            startWeek = weeks.minOrNull() ?: initial.startWeek,
-                            endWeek = weeks.maxOrNull() ?: initial.endWeek,
-                            parity = parity,
                             color = color
-                        )
+                        ).withWeeks(weeks)
                     )
                 },
                 shape = RoundedCornerShape(10.dp),
@@ -223,16 +257,16 @@ fun EditScreen(initial: CourseBlock, onCancel: () -> Unit, onSave: (CourseBlock)
                     hour = startH,
                     minute = startM,
                     isError = showTimeError,
-                    onHour = { startH = it; showTimeError = false },
-                    onMinute = { startM = it; showTimeError = false }
+                    onHour = { startH = it; showTimeError = false; syncPeriodsFromTimes(sh = it) },
+                    onMinute = { startM = it; showTimeError = false; syncPeriodsFromTimes(sm = it) }
                 )
                 TimeRow(
                     label = "结束",
                     hour = endH,
                     minute = endM,
                     isError = showTimeError,
-                    onHour = { endH = it; showTimeError = false },
-                    onMinute = { endM = it; showTimeError = false }
+                    onHour = { endH = it; showTimeError = false; syncPeriodsFromTimes(eh = it) },
+                    onMinute = { endM = it; showTimeError = false; syncPeriodsFromTimes(em = it) }
                 )
                 // 平时不提示格式，只在填错时说明原因。
                 if (showTimeError) {
@@ -249,42 +283,41 @@ fun EditScreen(initial: CourseBlock, onCancel: () -> Unit, onSave: (CourseBlock)
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    (1..25).forEach { w ->
+                    (1..maxWeek).forEach { w ->
                         ToggleChip(
                             label = "$w",
                             selected = w in weeks,
                             onClick = {
-                                if (w in weeks) weeks.remove(w) else {
-                                    weeks.add(w)
-                                    // 手点更外的周才扩区间，删周不缩，填充范围保持稳定。
-                                    if (w < weekLo) weekLo = w
-                                    if (w > weekHi) weekHi = w
-                                }
+                                if (w in weeks) weeks.remove(w) else weeks.add(w)
+                                showWeekError = false
                             }
                         )
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("每周" to 0, "单周" to 1, "双周" to 2).forEach { (label, v) ->
-                        ToggleChip(
-                            label = label,
-                            selected = parity == v,
-                            modifier = Modifier.weight(1f),
-                            onClick = {
-                                parity = v
-                                // 选单/双周时按固定区间自动填好周次，反复切换结果不变。
-                                val picked = (weekLo..weekHi).filter {
-                                    when (v) {
-                                        1 -> it % 2 == 1
-                                        2 -> it % 2 == 0
-                                        else -> true
-                                    }
-                                }
-                                weeks.clear()
-                                weeks.addAll(picked)
-                            }
-                        )
-                    }
+                    ToggleChip(
+                        label = "全选",
+                        selected = weeks.size == maxWeek,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            weeks.clear()
+                            weeks.addAll(1..maxWeek)
+                            showWeekError = false
+                        }
+                    )
+                    ToggleChip(
+                        label = "清空",
+                        selected = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = { weeks.clear() }
+                    )
+                }
+                if (showWeekError) {
+                    Text(
+                        "请至少选择一周",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
                 }
             }
 

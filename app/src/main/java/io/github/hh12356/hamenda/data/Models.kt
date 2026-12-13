@@ -13,39 +13,29 @@ data class CourseBlock(
     val endMin: Int = 525,
     val startWeek: Int = 1,
     val endWeek: Int = 25,
-    val parity: Int = 0,           // 0=every, 1=odd, 2=even
     val color: Int = DEFAULT_COLORS[0],
     val skippedWeeks: List<Int> = emptyList()  // 只删掉某几周的那一节
 ) {
     val duration: Int get() = endMin - startMin
 
-    /** 按具体周次集合重算 起始周/结束周/单双周/跳过的周。 */
+    fun activeWeeks(): List<Int> =
+        (startWeek..endWeek).filterNot { it in skippedWeeks }
+
+    /** 按具体周次集合重算 起始周/结束周/跳过的周。 */
     fun withWeeks(weeks: Collection<Int>): CourseBlock {
-        val sorted = weeks.sorted()
+        val sorted = weeks.filter { it >= 1 }.distinct().sorted()
         if (sorted.isEmpty()) return this
         val lo = sorted.first()
         val hi = sorted.last()
-        val missing = (lo..hi).filterNot { it in weeks }
-        val parity = when {
-            missing.isEmpty() -> 0
-            sorted.all { it % 2 == 1 } -> 1
-            sorted.all { it % 2 == 0 } -> 2
-            else -> 0
-        }
         return copy(
             startWeek = lo,
             endWeek = hi,
-            parity = parity,
-            skippedWeeks = if (parity == 0) missing else emptyList()
+            skippedWeeks = (lo..hi).filterNot { it in sorted }
         )
     }
 
     fun activeInWeek(week: Int): Boolean =
-        week in startWeek..endWeek && week !in skippedWeeks && when (parity) {
-            1 -> week % 2 == 1
-            2 -> week % 2 == 0
-            else -> true
-        }
+        week in startWeek..endWeek && week !in skippedWeeks
 }
 
 @Serializable

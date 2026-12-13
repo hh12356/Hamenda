@@ -25,35 +25,55 @@ fun startOfWeek(date: LocalDate, mondayStart: Boolean): LocalDate {
     else date.minusDays((day % 7).toLong())
 }
 
-fun weekStartDate(settings: AppSettings, week: Int): LocalDate {
+private fun firstWeekStart(settings: AppSettings, today: LocalDate = LocalDate.now()): LocalDate {
     val anchor = if (settings.semesterStart.isNotBlank()) {
         runCatching { LocalDate.parse(settings.semesterStart) }.getOrNull()
     } else null
-    val base = anchor ?: startOfWeek(LocalDate.now(), settings.weekStartMonday)
-    return base.plusDays(7L * (week - 1))
+    if (anchor == null) return startOfWeek(today, settings.weekStartMonday)
+    // 开学日期常选第一周周日（报到日）或周一（上课日），都归到同一教学周，避免切周起始日时整学期周次错位。
+    val sunday = startOfWeek(anchor, mondayStart = false)
+    return if (settings.weekStartMonday) sunday.plusDays(1) else sunday
 }
 
-fun dateFor(settings: AppSettings, week: Int, iso: Int): LocalDate {
+fun weekStartDate(settings: AppSettings, week: Int, today: LocalDate = LocalDate.now()): LocalDate =
+    firstWeekStart(settings, today).plusDays(7L * (week - 1))
+
+fun dateFor(settings: AppSettings, week: Int, iso: Int, today: LocalDate = LocalDate.now()): LocalDate {
     val startIso = if (settings.weekStartMonday) 1 else 7
     val offset = (iso - startIso + 7) % 7
-    return weekStartDate(settings, week).plusDays(offset.toLong())
+    return weekStartDate(settings, week, today).plusDays(offset.toLong())
 }
 
 fun currentWeek(settings: AppSettings, today: LocalDate = LocalDate.now()): Int {
     if (settings.semesterStart.isBlank()) return 1
-    val start = runCatching { LocalDate.parse(settings.semesterStart) }.getOrNull() ?: return 1
+    if (runCatching { LocalDate.parse(settings.semesterStart) }.isFailure) return 1
+    val start = firstWeekStart(settings, today)
     val days = ChronoUnit.DAYS.between(start, today)
-    return maxOf(1, (days / 7 + 1).toInt())
+    return maxOf(1L, Math.floorDiv(days, 7L) + 1L).toInt()
 }
 
 fun weekRangeLabel(block: CourseBlock): String {
-    val base = if (block.startWeek == block.endWeek) "第 ${block.startWeek} 周"
-    else "${block.startWeek}–${block.endWeek} 周"
-    return when (block.parity) {
-        1 -> "$base（单周）"
-        2 -> "$base（双周）"
-        else -> base
+    val active = block.activeWeeks()
+    if (active.isEmpty()) return "无周次"
+    if (active.size == 1) return "第 ${active.first()} 周"
+    val ranges = mutableListOf<IntRange>()
+    var segStart = active.first()
+    var prev = segStart
+    for (i in 1 until active.size) {
+        val w = active[i]
+        if (w == prev + 1) {
+            prev = w
+        } else {
+            ranges += segStart..prev
+            segStart = w
+            prev = w
+        }
     }
+    ranges += segStart..prev
+    val body = ranges.joinToString("、") { r ->
+        if (r.first == r.last) "${r.first}" else "${r.first}–${r.last}"
+    }
+    return "$body 周"
 }
 
 fun periodsInRange(startMin: Int, endMin: Int): List<Int> =

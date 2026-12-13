@@ -41,11 +41,15 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +62,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -83,8 +88,16 @@ import io.github.hh12356.hamenda.util.daysOf
 import io.github.hh12356.hamenda.util.minuteLabel
 import io.github.hh12356.hamenda.util.snap15
 import io.github.hh12356.hamenda.util.weekRangeLabel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.time.Duration
 import java.time.LocalDate
+import java.time.LocalDateTime
 import kotlin.math.roundToInt
 
 private val LEFT_WIDTH = 44.dp
@@ -106,18 +119,42 @@ private data class DragPreview(
         (originIdx + (dxPx / colWidthPx).roundToInt()).coerceIn(0, dayCount - 1)
 }
 
-private data class EditTarget(val block: CourseBlock)
-
 @Composable
 fun WeekScreen(store: Store, onOpenSettings: () -> Unit) {
     val settings = store.data.settings
-    val today = LocalDate.now()
-    var week by remember(settings.semesterStart, settings.weekStartMonday) {
-        mutableIntStateOf(currentWeek(settings, today))
+    val context = LocalContext.current
+    var today by remember { mutableStateOf(LocalDate.now()) }
+    DisposableEffect(context) {
+        val owner = context as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val now = LocalDate.now()
+                if (now != today) today = now
+            }
+        }
+        owner?.lifecycle?.addObserver(observer)
+        onDispose { owner?.lifecycle?.removeObserver(observer) }
     }
-    var editTarget by remember { mutableStateOf<EditTarget?>(null) }
+    LaunchedEffect(today) {
+        val now = LocalDateTime.now()
+        val nextMidnight = today.plusDays(1).atStartOfDay()
+        val waitMs = Duration.between(now, nextMidnight).toMillis().coerceAtLeast(0L) + 500L
+        delay(waitMs)
+        today = LocalDate.now()
+    }
+
+    val curWeek = currentWeek(settings, today)
+    val maxWeek = maxOf(25, curWeek, store.data.blocks.maxOfOrNull { it.endWeek } ?: 25)
+    var week by rememberSaveable(settings.semesterStart, settings.weekStartMonday, today) {
+        mutableIntStateOf(curWeek)
+    }
+    var editJson by rememberSaveable { mutableStateOf<String?>(null) }
+    val editBlock = remember(editJson) {
+        editJson?.let { runCatching { Json.decodeFromString<CourseBlock>(it) }.getOrNull() }
+    }
     var detailBlock by remember { mutableStateOf<CourseBlock?>(null) }
     var menuBlock by remember { mutableStateOf<CourseBlock?>(null) }
+    var confirmDeleteCourse by remember { mutableStateOf<CourseBlock?>(null) }
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(
@@ -129,10 +166,11 @@ fun WeekScreen(store: Store, onOpenSettings: () -> Unit) {
             TopBar(
                 settings = settings,
                 week = week,
-                currentWeek = currentWeek(settings, today),
+                currentWeek = curWeek,
+                today = today,
                 onPrev = { if (week > 1) week-- },
-                onNext = { week++ },
-                onGoCurrent = { week = currentWeek(settings, today) },
+                onNext = { if (week < maxWeek) week++ },
+                onGoCurrent = { week = curWeek },
                 onOpenSettings = onOpenSettings
             )
             DayHeaderRow(settings, week, today)
@@ -140,21 +178,27 @@ fun WeekScreen(store: Store, onOpenSettings: () -> Unit) {
                 store = store,
                 settings = settings,
                 week = week,
+                today = today,
                 modifier = Modifier.weight(1f),
-                onChangeWeek = { delta -> if (week + delta >= 1) week += delta },
+                onChangeWeek = { delta ->
+                    val next = week + delta
+                    if (next in 1..maxWeek) week = next
+                },
                 onCreate = { day, minute ->
-                    val end = (minute + 45).coerceAtMost(settings.dayEndMin)
+                    val maxStart = (settings.dayEndMin - 15).coerceAtLeast(settings.dayStartMin)
+                    val start = minute.coerceIn(settings.dayStartMin, maxStart)
+                    val end = (start + 45).coerceAtMost(settings.dayEndMin)
                     // 新块默认 45 分钟，撞上已有课程就不建。
                     val overlaps = store.data.blocks.any {
                         it.dayOfWeek == day && it.activeInWeek(week) &&
-                            minute < it.endMin && it.startMin < end
+                            start < it.endMin && it.startMin < end
                     }
-                    if (!overlaps) {
-                        editTarget = EditTarget(
+                    if (end > start && !overlaps) {
+                        editJson = Json.encodeToString(
                             CourseBlock(
                                 id = System.nanoTime(),
                                 dayOfWeek = day,
-                                startMin = minute,
+                                startMin = start,
                                 endMin = end,
                                 // 新建只落在当前这一周，要每周自己再改。
                                 startWeek = week,
@@ -170,13 +214,13 @@ fun WeekScreen(store: Store, onOpenSettings: () -> Unit) {
             )
         }
 
-        editTarget?.let { target ->
+        editBlock?.let { block ->
             EditScreen(
-                initial = target.block,
-                onCancel = { editTarget = null },
-                onSave = { block ->
-                    store.upsertBlock(block)
-                    editTarget = null
+                initial = block,
+                onCancel = { editJson = null },
+                onSave = { saved ->
+                    store.upsertBlock(saved)
+                    editJson = null
                 }
             )
         }
@@ -213,9 +257,35 @@ fun WeekScreen(store: Store, onOpenSettings: () -> Unit) {
         CourseMenuDialog(
             block = block,
             onDismiss = { menuBlock = null },
-            onEdit = { menuBlock = null; editTarget = EditTarget(block) },
+            onEdit = { menuBlock = null; editJson = Json.encodeToString(block) },
             onDeleteThis = { menuBlock = null; store.skipWeek(block, week) },
-            onDeleteCourse = { menuBlock = null; store.deleteByName(block.name) }
+            onDeleteCourse = { menuBlock = null; confirmDeleteCourse = block }
+        )
+    }
+
+    confirmDeleteCourse?.let { block ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteCourse = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("删除这门课") },
+            text = {
+                Text(
+                    if (block.name.isBlank()) "确定删除这节未命名课程吗？此操作不可撤销。"
+                    else "确定删除「${block.name}」在所有周次的全部课时吗？此操作不可撤销。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (block.name.isBlank()) store.deleteBlock(block.id)
+                    else store.deleteByName(block.name)
+                    confirmDeleteCourse = null
+                }) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteCourse = null }) { Text("取消") }
+            }
         )
     }
 }
@@ -225,6 +295,7 @@ private fun TopBar(
     settings: AppSettings,
     week: Int,
     currentWeek: Int,
+    today: LocalDate,
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onGoCurrent: () -> Unit,
@@ -247,7 +318,7 @@ private fun TopBar(
             Text("第 $week 周", style = MaterialTheme.typography.titleLarge)
             if (settings.showWeekRange) {
                 Text(
-                    weekDateRangeLabel(settings, week),
+                    weekDateRangeLabel(settings, week, today),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -288,7 +359,7 @@ private fun DayHeaderRow(settings: AppSettings, week: Int, today: LocalDate) {
     Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp)) {
         Spacer(Modifier.width(LEFT_WIDTH))
         daysOf(settings).forEach { iso ->
-            val date = dateFor(settings, week, iso)
+            val date = dateFor(settings, week, iso, today)
             val isToday = date == today
             Column(
                 Modifier.weight(1f).padding(horizontal = 2.dp),
@@ -325,10 +396,10 @@ private fun DayHeaderRow(settings: AppSettings, week: Int, today: LocalDate) {
     }
 }
 
-private fun weekDateRangeLabel(settings: AppSettings, week: Int): String {
+private fun weekDateRangeLabel(settings: AppSettings, week: Int, today: LocalDate): String {
     val days = daysOf(settings)
-    val start = dateFor(settings, week, days.first())
-    val end = dateFor(settings, week, days.last())
+    val start = dateFor(settings, week, days.first(), today)
+    val end = dateFor(settings, week, days.last(), today)
     return "${start.monthValue}月${start.dayOfMonth}日 – ${end.monthValue}月${end.dayOfMonth}日"
 }
 
@@ -337,6 +408,7 @@ private fun WeekTimeline(
     store: Store,
     settings: AppSettings,
     week: Int,
+    today: LocalDate,
     modifier: Modifier = Modifier,
     onChangeWeek: (Int) -> Unit,
     onCreate: (Int, Int) -> Unit,
@@ -358,8 +430,7 @@ private fun WeekTimeline(
         val leftPx = with(density) { LEFT_WIDTH.toPx() }
         val padPx = with(density) { TIMELINE_PAD.toPx() }
         // 只在真的翻到本周时给今天那列加底色，否则上上周的周二也会亮着。
-        val today = LocalDate.now()
-        val todayIdx = days.indexOfFirst { dateFor(settings, week, it) == today }
+        val todayIdx = days.indexOfFirst { dateFor(settings, week, it, today) == today }
         val textMeasurer = rememberTextMeasurer()
 
         val separator = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
@@ -385,10 +456,10 @@ private fun WeekTimeline(
         fun hitBlock(pos: Offset): Boolean {
             if (pos.x < leftPx) return false
             val idx = ((pos.x - leftPx) / colWidthPx).toInt().coerceIn(0, days.size - 1)
-            val minute = snap15(settings.dayStartMin + ((pos.y - padPx) / pxPerMin).toInt())
+            val minute = settings.dayStartMin + (pos.y - padPx) / pxPerMin
             return blocks.any { b ->
                 b.dayOfWeek == days[idx] && b.activeInWeek(week) &&
-                    minute in b.startMin until b.endMin
+                    minute >= b.startMin && minute < b.endMin
             }
         }
 
@@ -420,7 +491,7 @@ private fun WeekTimeline(
                         val elapsed = System.currentTimeMillis() - startAt
                         if (up == null && elapsed >= viewConfiguration.longPressTimeoutMillis - 32) {
                             val pos = down.position
-                            if (!hitBlock(pos)) {
+                            if (pos.x >= leftPx && pos.y in padPx..(size.height - padPx) && !hitBlock(pos)) {
                                 val idx = ((pos.x - leftPx) / colWidthPx).toInt().coerceIn(0, days.size - 1)
                                 val minute = snapToGrid(
                                     (settings.dayStartMin + (pos.y - padPx) / pxPerMin).toFloat(), settings
@@ -523,20 +594,20 @@ private fun WeekTimeline(
                                             if (dragging) {
                                                 drag?.takeIf { it.blockId == block.id }?.let { p ->
                                                     // 拖动时不吸附，松手才吸附到最近的一列和格子。
+                                                    val maxStart = (settings.dayEndMin - p.duration)
+                                                        .coerceAtLeast(settings.dayStartMin)
                                                     val snapped = snapToGrid(p.startMin, settings)
-                                                        .coerceIn(
-                                                            settings.dayStartMin,
-                                                            settings.dayEndMin - p.duration
-                                                        )
+                                                        .coerceIn(settings.dayStartMin, maxStart)
                                                     val targetDay =
                                                         days[p.targetIdx(colWidthPx, days.size)]
-                                                    // 和该天已有课程重叠就不存，块自然回到原处。
-                                                    val blocked = blocks.any {
-                                                        it.id != block.id &&
-                                                            it.dayOfWeek == targetDay &&
-                                                            it.activeInWeek(week) &&
-                                                            snapped < it.endMin &&
-                                                            it.startMin < snapped + p.duration
+                                                    // 只要在任一共用教学周与该天已有课程重叠就不存，块自然回到原处。
+                                                    val activeWeeks = block.activeWeeks().toSet()
+                                                    val blocked = blocks.any { other ->
+                                                        other.id != block.id &&
+                                                            other.dayOfWeek == targetDay &&
+                                                            snapped < other.endMin &&
+                                                            other.startMin < snapped + p.duration &&
+                                                            other.activeWeeks().any { it in activeWeeks }
                                                     }
                                                     if (!blocked) {
                                                         store.upsertBlock(

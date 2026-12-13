@@ -35,13 +35,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.view.doOnLayout
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.hh12356.hamenda.data.CourseBlock
 import io.github.hh12356.hamenda.data.JW_LOGIN_URL
 import io.github.hh12356.hamenda.data.parseZfTimetable
 import io.github.hh12356.hamenda.data.zfTerm
+import io.github.hh12356.hamenda.data.zfTermName
 
 /**
  * 内嵌教务登录页：账号密码只在教务页面里输入，应用不碰也不存；
@@ -56,11 +56,11 @@ fun JwImportDialog(
     onResult: (List<CourseBlock>) -> Unit
 ) {
     val context = LocalContext.current
-    val (xnm, xqm) = remember { zfTerm(semesterStart) }
+    val (xnm, defaultXqm) = remember { zfTerm(semesterStart) }
+    var selectedXqm by remember { mutableStateOf(defaultXqm) }
+    val xqmRef = remember { arrayOf(defaultXqm) }
     var error by remember { mutableStateOf<String?>(null) }
-    val termLabel = remember {
-        "$xnm-${xnm.toInt() + 1} 学年 · " + if (xqm == "3") "第一学期" else "第二学期"
-    }
+    val yearLabel = remember(xnm) { "$xnm-${xnm.toInt() + 1} 学年" }
     val web = remember {
         WebView(context).apply {
             settings.javaScriptEnabled = true
@@ -98,7 +98,7 @@ fun JwImportDialog(
                             error = "课表数据解析失败，可能登录已过期"
                         }
                         blocks.isEmpty() -> if (lastUrl.contains("xtgl/index")) {
-                            error = "该学期没有查到课程"
+                            error = "$yearLabel · ${zfTermName(xqmRef[0])}未查到课程，可在上方切换学期重试"
                         }
                         else -> onResult(blocks)
                     }
@@ -111,9 +111,10 @@ fun JwImportDialog(
             // 认证中途的 /sso/ 页面也顺手试一次，失败就等下一次跳转。
             override fun onPageFinished(view: WebView, url: String) {
                 lastUrl = url
-                if (url.contains("login_slogin") || !tried.add(url)) return
+                val curXqm = xqmRef[0]
+                if (url.contains("login_slogin") || !tried.add("$url#$curXqm")) return
                 if (url.startsWith("https://jwgl.whu.edu.cn/")) {
-                    view.evaluateJavascript(fetchJs(xnm, xqm), null)
+                    view.evaluateJavascript(fetchJs(xnm, curXqm), null)
                 }
                 // 学校移动版页面按 100vh 排版，而 WebView 里 100vh 会算成 0，
                 // 整块内容被 overflow 裁掉显示成白屏；改成按内容撑开。
@@ -155,12 +156,34 @@ fun JwImportDialog(
                     Column(Modifier.weight(1f)) {
                         Text("登录教务系统", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "导入 $termLabel",
+                            "导入 $yearLabel · ${zfTermName(selectedXqm)}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     TextButton(onClick = onDismiss) { Text("取消") }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("3", "12", "16").forEach { code ->
+                        ToggleChip(
+                            label = zfTermName(code),
+                            selected = selectedXqm == code,
+                            compact = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                selectedXqm = code
+                                xqmRef[0] = code
+                                error = null
+                                val url = web.url.orEmpty()
+                                if (url.startsWith("https://jwgl.whu.edu.cn/") && !url.contains("login_slogin")) {
+                                    web.evaluateJavascript(fetchJs(xnm, code), null)
+                                }
+                            }
+                        )
+                    }
                 }
                 error?.let {
                     Text(
@@ -207,10 +230,7 @@ private const val FIX_VH_JS = """(function(){
 })()"""
 
 // 课表接口必须带 validate 和 xzlx=ck，只给 xnm/xqm 时服务器只回一个 kbList 为空的壳。
-private fun fetchJs(xnm: String, xqm: String): String {
-    val candidates = listOf(xqm, "3", "12").distinct()
-        .joinToString(",") { "'xnm=$xnm&xqm=$it'" }
-    return """
+private fun fetchJs(xnm: String, xqm: String): String = """
     (async function () {
       var url = '/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N2151';
       var headers = {
@@ -221,17 +241,8 @@ private fun fetchJs(xnm: String, xqm: String): String {
       function validate() {
         return 'sl' + Math.floor(1e10 * Math.random()).toString(36) + Date.now().toString(36);
       }
-      var cands = [$candidates], last = '';
-      for (var i = 0; i < cands.length; i++) {
-        var body = 'validate=' + validate() + '&' + cands[i] + '&xzlx=ck';
-        var r = await fetch(url, { method: 'POST', credentials: 'include', headers: headers, body: body });
-        last = await r.text();
-        try {
-          var json = JSON.parse(last);
-          if (json.kbList && json.kbList.length) break;
-        } catch (e) { }
-      }
-      Hamenda.onTimetable(last);
+      var body = 'validate=' + validate() + '&xnm=$xnm&xqm=$xqm&xzlx=ck';
+      var r = await fetch(url, { method: 'POST', credentials: 'include', headers: headers, body: body });
+      Hamenda.onTimetable(await r.text());
     })();
 """.trimIndent()
-}

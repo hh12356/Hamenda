@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -32,7 +33,7 @@ private fun App() {
         mode = store.data.settings.themeMode,
         accent = store.data.settings.accent
     ) {
-        var showSettings by remember { mutableStateOf(false) }
+        var showSettings by rememberSaveable { mutableStateOf(false) }
         Surface(Modifier.fillMaxSize()) {
             if (showSettings) {
                 SettingsScreen(store, onBack = { showSettings = false })
